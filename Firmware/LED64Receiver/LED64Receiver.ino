@@ -50,6 +50,10 @@ constexpr uint8_t kAnimationMagic[] = {'L', 'E', 'D', '2'};
 constexpr int kPresetCount = 8;
 constexpr size_t kMaxNameBytes = 48;
 constexpr size_t kCommandBytes = 192;
+// READ sends a preset file back in blocks. Each DATA line carries 96 bytes as 128 base64
+// characters, so it fits in a reply line.
+constexpr size_t kReadLineBytes = 96;
+constexpr size_t kReadBlockBytes = kReadLineBytes * 16;
 constexpr int kNormalView = 0;
 // ESP32-LEDPRO switches: SW3 is GPIO35 and SW1 (LOAD) is GPIO0. Both have external
 // pull-up resistors and read low while pressed.
@@ -58,6 +62,11 @@ constexpr int kPreviousButtonPin = 0;
 constexpr unsigned long kDebounceMs = 40;
 constexpr size_t kBleBufferBytes = 4096;
 constexpr TickType_t kBleWriteWait = pdMS_TO_TICKS(3000);
+// The board checks Bluetooth once a second. Advertising that stopped without a connection
+// starts again, and a connection that sends nothing for two minutes is closed so that
+// another PC, or the same PC after the editor closed, can find the board again.
+constexpr unsigned long kBleCheckMs = 1000;
+constexpr unsigned long kBleIdleMs = 120000;
 constexpr char kServiceUUID[] = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
 constexpr char kReceiveUUID[] = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
 constexpr char kTransmitUUID[] = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
@@ -146,6 +155,11 @@ StreamBufferHandle_t bleReceived = nullptr;
 volatile bool bleConnected = false;
 volatile bool bleDisconnected = false;
 volatile uint16_t bleConnection = 0;
+volatile unsigned long bleActivity = 0;
+volatile int bleDisconnectReason = 0;
+unsigned long bleChecked = 0;
+unsigned int bleAdvertisingRestarts = 0;
+unsigned int bleIdleDisconnects = 0;
 
 bool validBrightness(unsigned int level) { return level >= kMinBrightness && level <= kMaxBrightness; }
 
@@ -188,7 +202,11 @@ void bleSend(const char* text, size_t length) {
   if (chunk > 180) chunk = 180;
   for (size_t offset = 0; offset < length; offset += chunk) {
     const size_t count = min(chunk, length - offset);
-    bleTransmit->notify(reinterpret_cast<const uint8_t*>(text + offset), count, bleConnection);
+    // READ sends many lines at once. When the stack has no buffer left, wait instead of dropping a line.
+    for (int attempt = 0; attempt < 100 && bleConnected; ++attempt) {
+      if (bleTransmit->notify(reinterpret_cast<const uint8_t*>(text + offset), count, bleConnection)) break;
+      delay(2);
+    }
   }
 }
 
@@ -553,6 +571,50 @@ void encodeHex(const uint8_t* bytes, size_t length, char* hex) {
   for (size_t index = 0; index < length; ++index) sprintf(hex + index * 2, "%02X", bytes[index]);
 }
 
+void encodeBase64(const uint8_t* bytes, size_t length, char* text) {
+  static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t written = 0;
+  for (size_t index = 0; index < length; index += 3) {
+    const uint32_t value = bytes[index] << 16 | (index + 1 < length ? bytes[index + 1] << 8 : 0) |
+                           (index + 2 < length ? bytes[index + 2] : 0);
+    text[written++] = digits[value >> 18 & 63];
+    text[written++] = digits[value >> 12 & 63];
+    text[written++] = index + 1 < length ? digits[value >> 6 & 63] : '=';
+    text[written++] = index + 2 < length ? digits[value & 63] : '=';
+  }
+  text[written] = '\0';
+}
+
+// Sends up to kReadBlockBytes of a preset file from `offset` as DATA lines, then
+// "PART <slot> <offset> <length> <CRC-32 of the block> <file size>".
+void sendPresetBlock(int slot, unsigned long offset) {
+  static uint8_t block[kReadBlockBytes];
+  char path[16];
+  presetPath(path, slot, "bin");
+  File file = presetStorage.open(path, FILE_READ);
+  if (!file) {
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+  const size_t size = file.size();
+  if (offset > size) {
+    reply("LED64/4 ERROR COMMAND");
+    return;
+  }
+  const size_t length = min(kReadBlockBytes, size - static_cast<size_t>(offset));
+  if (!file.seek(offset) || file.read(block, length) != length) {
+    reply("LED64/4 ERROR STORAGE");
+    return;
+  }
+  char text[kReadLineBytes / 3 * 4 + 1];
+  for (size_t position = 0; position < length; position += kReadLineBytes) {
+    encodeBase64(block + position, min(kReadLineBytes, length - position), text);
+    reply("LED64/4 DATA %s", text);
+  }
+  reply("LED64/4 PART %d %lu %u %08lX %u", slot, offset, static_cast<unsigned int>(length),
+        static_cast<unsigned long>(checksum(block, length)), static_cast<unsigned int>(size));
+}
+
 void discardDraft() {
   draft.close();
   if (draftSlot == 0) {
@@ -755,11 +817,17 @@ void handleAnimationCommand() {
   }
 }
 
+void replyBluetoothState();
+
 void handlePresetCommand() {
   if (strcmp(command, "LED64/4 PING") == 0) {
     if (!panelReady) reply("LED64/4 ERROR PANEL");
     else if (!presetReady) reply("LED64/4 ERROR STORAGE");
     else reply("LED64/4 READY 64 64 %d %d", kPresetCount, activeView);
+    return;
+  }
+  if (strcmp(command, "LED64/4 BLE") == 0) {
+    replyBluetoothState();
     return;
   }
   if (!panelReady) {
@@ -773,6 +841,7 @@ void handlePresetCommand() {
 
   int slot = 0;
   unsigned long crc = 0;
+  unsigned long offset = 0;
   unsigned int count, requestedBrightness, requestedSwap, bits = 16;
   uint8_t format = kRgb565;
   char name[kMaxNameBytes * 2 + 8];
@@ -802,6 +871,10 @@ void handlePresetCommand() {
     if (slot == 0) reply("LED64/4 ERROR EMPTY");
     else if (showView(slot)) reply("LED64/4 SHOWING %d", slot);
     else reply("LED64/4 ERROR STORAGE");
+  } else if (sscanf(command, "LED64/4 READ %d %lu %c", &slot, &offset, &extra) == 2) {
+    if (!validSlot(slot)) reply("LED64/4 ERROR SLOT");
+    else if (!presetExists(slot)) reply("LED64/4 ERROR EMPTY");
+    else sendPresetBlock(slot, offset);
   } else if (sscanf(command, "LED64/4 DELETE %d %c", &slot, &extra) == 1) {
     if (!validSlot(slot)) {
       reply("LED64/4 ERROR SLOT");
@@ -1084,10 +1157,12 @@ void pollButtons() {
 class ServerEvents : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer*, NimBLEConnInfo& connection) override {
     bleConnection = connection.getConnHandle();
+    bleActivity = millis();
     bleConnected = true;
   }
 
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    bleDisconnectReason = reason;
     bleConnected = false;
     bleDisconnected = true;
   }
@@ -1096,6 +1171,7 @@ class ServerEvents : public NimBLEServerCallbacks {
 class ReceiveEvents : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
     const NimBLEAttValue& value = characteristic->getValue();
+    bleActivity = millis();
     // Waiting here holds back the Bluetooth stack, which in turn slows the sender down.
     if (value.length() > 0) xStreamBufferSend(bleReceived, value.data(), value.length(), kBleWriteWait);
   }
@@ -1123,6 +1199,41 @@ void startBluetooth() {
   advertising->addServiceUUID(kServiceUUID);
   advertising->enableScanResponse(true);
   advertising->start();
+}
+
+bool bleTransferActive() {
+  return (receiving != Reception::none && receivingSource == Source::ble) ||
+         (draft && draftSource == Source::ble) || (liveActive && liveSource == Source::ble);
+}
+
+// Restarts advertising that stopped while nothing is connected, and closes an idle connection.
+void maintainBluetooth() {
+  if (bleServer == nullptr || millis() - bleChecked < kBleCheckMs) return;
+  bleChecked = millis();
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+  if (bleServer->getConnectedCount() == 0) {
+    if (bleConnected) {
+      bleConnected = false;
+      bleDisconnected = true;
+    }
+    if (!advertising->isAdvertising() && advertising->start()) ++bleAdvertisingRestarts;
+  } else if (millis() - bleActivity > kBleIdleMs && !bleTransferActive()) {
+    bleActivity = millis();
+    ++bleIdleDisconnects;
+    bleServer->disconnect(bleConnection);
+  }
+}
+
+// Reports the Bluetooth state, so a board that cannot be found can be checked over USB.
+void replyBluetoothState() {
+  if (bleServer == nullptr) {
+    reply("LED64/4 BLE OFF");
+    return;
+  }
+  const unsigned int connections = bleServer->getConnectedCount();
+  reply("LED64/4 BLE %u %d %lu %u %u %d", connections, NimBLEDevice::getAdvertising()->isAdvertising() ? 1 : 0,
+        connections ? (millis() - bleActivity) / 1000 : 0, bleAdvertisingRestarts, bleIdleDisconnects,
+        bleDisconnectReason);
 }
 
 void loadSettings() {
@@ -1200,6 +1311,7 @@ void loop() {
     if (liveActive && liveSource == Source::ble) stopLive();
     if (bleReceived != nullptr) xStreamBufferReset(bleReceived);
   }
+  maintainBluetooth();
   pollButtons();
   if (playing && preparedFrameMilliseconds == 0 && !prepareNextFrame()) playing.close();
   if (playing && esp_timer_get_time() >= nextFrameTimeUs && !showPreparedFrame(nextFrameTimeUs)) playing.close();

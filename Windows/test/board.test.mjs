@@ -3,15 +3,45 @@ import test from 'node:test';
 import { bluetoothChunk, createChunkWriter, createLineReader } from '../src/bluetooth.mjs';
 import { frame, grid } from '../src/model.mjs';
 import {
-  checksum, decodeName, deletePreset, encodeName, fitName, listPresets, packPixels, presetsUnsupported,
-  renamePreset, sendFrames, sendPreset, showPreset,
+  checksum, decodeName, decodePresetFile, deletePreset, encodeName, fitName, listPresets, packPixels,
+  presetReadUnsupported, presetsUnsupported, readPreset, renamePreset, sendFrames, sendPreset, showPreset,
 } from '../src/serial.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 // A LED64/4 board that parses a byte stream, so it works with whole packets and BLE chunks alike.
-function fakeBoard({ answer, trueColor = false, runLength = false } = {}) {
+// Builds the receiver's preset files: a still, or an animation with the header byte 7 format.
+function stillFile(brightness, crc, payload) {
+  const file = new Uint8Array(6 + payload.length);
+  file.set([brightness, 0]);
+  new DataView(file.buffer).setUint32(2, parseInt(crc, 16), true);
+  file.set(payload, 6);
+  return file;
+}
+
+function animationFile(draft) {
+  const format = draft.bits === 24 ? 2 : 0;
+  const parts = [Uint8Array.from([76, 69, 68, 50, draft.count, draft.brightness, 0, format])];
+  for (const [index, payload] of draft.payloads.entries()) {
+    const head = format === 2 ? 4 : 2;
+    const record = new Uint8Array(head + payload.length);
+    const view = new DataView(record.buffer);
+    view.setUint16(0, draft.frames[index], true);
+    if (format === 2) view.setUint16(2, payload.length, true);
+    record.set(payload, head);
+    parts.push(record);
+  }
+  const file = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    file.set(part, offset);
+    offset += part.length;
+  }
+  return file;
+}
+
+function fakeBoard({ answer, trueColor = false, runLength = false, readable = true } = {}) {
   const board = { commands: [], replies: [], slots: Array(8).fill(null), active: 0, payloads: [] };
   let buffer = new Uint8Array();
   let waiting;
@@ -49,25 +79,42 @@ function fakeBoard({ answer, trueColor = false, runLength = false } = {}) {
         assert.equal(payload.length, 12288);
         assert.equal(checksum(payload), args[1]);
         board.payloads.push(payload);
-        board.slots[Number(args[0]) - 1] = { slot: Number(args[0]), frames: 1, name: args[4] };
+        board.slots[Number(args[0]) - 1] = {
+          slot: Number(args[0]), frames: 1, name: args[4], file: stillFile(Number(args[2]), args[1], payload),
+        };
         return reply(`LED64/4 OK ${args[0]} ${args[1]}`);
+      case 'READ': {
+        const slot = board.slots[Number(args[0]) - 1];
+        if (!readable) return reply('LED64/4 ERROR COMMAND');
+        if (!slot) return reply('LED64/4 ERROR EMPTY');
+        const offset = Number(args[1]);
+        const block = slot.file.subarray(offset, offset + 1536);
+        for (let position = 0; position < block.length; position += 96) {
+          reply(`LED64/4 DATA ${Buffer.from(block.subarray(position, position + 96)).toString('base64')}`);
+        }
+        return reply(`LED64/4 PART ${args[0]} ${offset} ${block.length} ${checksum(block)} ${slot.file.length}`);
+      }
       case 'COLOR':
         if (!trueColor) return reply('LED64/4 ERROR COMMAND');
         return reply(`LED64/4 COLOR 24 12${runLength ? ' RLE' : ''}`);
       case 'BEGIN':
         draft = {
           slot: Number(args[0]), count: Number(args[1]), name: args[4], frames: [], bits: Number(args[5] ?? 16),
+          brightness: Number(args[2]), payloads: [],
         };
         return reply('LED64/4 OPEN');
       case 'FRAME':
         assert.equal(payload.length, Number(args[2] ?? frameBytes()));
         assert.equal(checksum(payload), args[1]);
         draft.frames.push(Number(args[0]));
+        draft.payloads.push(payload);
         board.payloads.push(payload);
         return reply(`LED64/4 STORED ${draft.frames.length}`);
       case 'COMMIT':
         assert.equal(draft.frames.length, draft.count);
-        board.slots[draft.slot - 1] = { slot: draft.slot, frames: draft.count, name: draft.name, timing: draft.frames };
+        board.slots[draft.slot - 1] = {
+          slot: draft.slot, frames: draft.count, name: draft.name, timing: draft.frames, file: animationFile(draft),
+        };
         return reply(`LED64/4 OK ${draft.slot} ${draft.count}`);
       default:
         return reply('LED64/4 ERROR COMMAND');
@@ -339,4 +386,54 @@ test('stores a 24-bit preset animation when the board accepts it', async () => {
   await assert.rejects(
     sendPreset(legacy.link, 2, '', [frame(shade, 100), frame(shade, 100)], 255, 'RGB'), /受信用プログラムを更新/,
   );
+});
+
+test('reads presets back into editor colors for each stored format and color order', async () => {
+  const picture = grid(64, 64);
+  picture.pixels = picture.pixels.map((_, index) => (index * 2654435761) % 0x1000000);
+  const banner = grid(64, 64);
+  banner.pixels.fill(0x00c0ff, 64 * 20, 64 * 44);
+  const original = [frame(picture, 120), frame(banner, 1), frame(grid(64, 64), 60000)];
+  for (const order of ['RGB', 'GRB', 'BGR']) {
+    const board = fakeBoard({ trueColor: true, runLength: true });
+    await sendPreset(board.link, 4, '', original, 200, order);
+    const progress = [];
+    const bytes = await readPreset(board.link, 4, { progress: (done, total) => progress.push([done, total]) });
+    assert.equal(progress.at(-1)[0], bytes.length);
+    assert.ok(progress.length > 1);
+    const { brightness, frames } = decodePresetFile(bytes, order);
+    assert.equal(brightness, 200);
+    assert.deepEqual(frames.map(item => item.milliseconds), [120, 1, 60000]);
+    assert.deepEqual(frames.map(item => item.grid), original.map(item => item.grid));
+  }
+  const still = fakeBoard();
+  await sendPreset(still.link, 1, '', [frame(picture)], 64, 'GBR');
+  const decoded = decodePresetFile(await readPreset(still.link, 1), 'GBR');
+  assert.equal(decoded.brightness, 64);
+  assert.deepEqual(decoded.frames[0].grid, picture);
+});
+
+test('reads RGB565 presets from older uploads to the nearest 8-bit colors', async () => {
+  const shade = grid(64, 64);
+  shade.pixels.fill(0xf8fcf8);
+  shade.pixels[1] = 0x081018;
+  const board = fakeBoard();
+  await sendPreset(board.link, 2, '', [frame(shade, 100), frame(grid(64, 64), 100)], 128, 'RGB');
+  const { frames } = decodePresetFile(await readPreset(board.link, 2), 'RGB');
+  assert.equal(frames[0].grid.pixels[0], 0xffffff);
+  assert.equal(frames[0].grid.pixels[1], 0x081018);
+});
+
+test('reports receivers that cannot read presets and damaged data', async () => {
+  const old = fakeBoard({ readable: false });
+  await sendPreset(old.link, 1, '', [frame(grid(64, 64))], 64, 'RGB');
+  await assert.rejects(readPreset(old.link, 1), error => error.message === presetReadUnsupported);
+  const empty = fakeBoard();
+  await assert.rejects(readPreset(empty.link, 3), /そのプリセットは空です/);
+  const damaged = fakeBoard({
+    answer: line => (line.startsWith('LED64/4 READ') ? 'LED64/4 PART 1 0 0 00000000 12294' : undefined),
+  });
+  await sendPreset(damaged.link, 1, '', [frame(grid(64, 64))], 64, 'RGB');
+  await assert.rejects(readPreset(damaged.link, 1), /ずれがありました/);
+  assert.throws(() => decodePresetFile(new Uint8Array(100)), /形式を読み取れませんでした/);
 });

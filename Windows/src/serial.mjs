@@ -392,6 +392,145 @@ export async function sendPreset(
   await exchange('COMMIT', `OK ${slot} ${frames.length}`);
 }
 
+export const presetReadUnsupported =
+  'この掲示板の受信用プログラムはプリセットの読み出しに対応していません。受信用プログラムを更新してください。';
+// The largest preset is a 96-frame RGB888 animation: 8 + 96 * (2 + 2 + 12288) bytes.
+const maxPresetFileBytes = 8 + 96 * (4 + 12288);
+
+function decodeBase64(text) {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) {
+    throw new Error('基板から届いたプリセットのデータを読み取れませんでした。');
+  }
+  return Uint8Array.from(atob(text), character => character.charCodeAt(0));
+}
+
+// Reads the stored file of a preset with READ. The board answers each READ with up to
+// 1536 bytes as base64 DATA lines and a PART line that checks them.
+export async function readPreset(link, slot, { signal, progress = () => {} } = {}) {
+  validSlot(slot);
+  const exchange = await openPresets(link, { signal });
+  let file;
+  let offset = 0;
+  do {
+    signal?.throwIfAborted();
+    const chunks = [];
+    let line;
+    try {
+      line = await exchange.ask(`READ ${slot} ${offset}`, accept);
+    } catch (error) {
+      if (error.cause === 'LED64/4 ERROR COMMAND') throw new Error(presetReadUnsupported, { cause: error.cause });
+      throw error;
+    }
+    for (; line.data; line = await exchange.receive(accept)) chunks.push(line.data);
+    const block = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+    let position = 0;
+    for (const chunk of chunks) {
+      block.set(chunk, position);
+      position += chunk.length;
+    }
+    file ??= new Uint8Array(line.size);
+    if (line.slot !== slot || line.offset !== offset || line.length !== block.length || line.size !== file.length ||
+        (offset + block.length < file.length && block.length === 0) || checksum(block) !== line.crc) {
+      throw new Error('基板から届いたプリセットのデータにずれがありました。もう一度読み込んでください。');
+    }
+    file.set(block, offset);
+    offset += block.length;
+    progress(offset, file.length);
+  } while (offset < file.length);
+  return file;
+
+  function accept(line) {
+    if (line.startsWith('LED64/4 DATA ')) return { data: decodeBase64(line.slice(13)) };
+    const parts = line.split(' ');
+    if (parts[0] !== 'LED64/4' || parts[1] !== 'PART' || parts.length !== 7) return undefined;
+    const [slotText, offsetText, lengthText, crc, sizeText] = parts.slice(2);
+    const values = [slotText, offsetText, lengthText, sizeText].map(Number);
+    if (!values.every(Number.isInteger) || values[3] < 1 || values[3] > maxPresetFileBytes) {
+      throw new Error(`基板から届いたプリセットのデータを読み取れませんでした: ${line}`);
+    }
+    const [lineSlot, lineOffset, length, size] = values;
+    return { slot: lineSlot, offset: lineOffset, length, crc: crc.toUpperCase(), size };
+  }
+}
+
+// Turns stored panel bytes back into editor colors: the inverse of packPixels.
+function unpackPixel(bytes, offset, rgb565, order, swap) {
+  let signals;
+  if (rgb565) {
+    const value = bytes[offset] | bytes[offset + 1] << 8;
+    const red = value >> 11;
+    const green = value >> 5 & 63;
+    const blue = value & 31;
+    signals = [red << 3 | red >> 2, green << 2 | green >> 4, blue << 3 | blue >> 2];
+  } else {
+    signals = [bytes[offset], bytes[offset + 1], bytes[offset + 2]];
+  }
+  // The board shows a stored swap flag by exchanging the green and blue signals.
+  if (swap) signals = [signals[0], signals[2], signals[1]];
+  const [first, second, third] = channelShifts[order];
+  return (signals[0] << first | signals[1] << second | signals[2] << third) >>> 0;
+}
+
+function unpackGrid(bytes, rgb565, order, swap) {
+  const stride = rgb565 ? 2 : 3;
+  const pixels = Array.from({ length: 64 * 64 }, (_, index) =>
+    unpackPixel(bytes, index * stride, rgb565, order, swap));
+  return { width: 64, height: 64, pixels };
+}
+
+function expandRuns(runs) {
+  const bytes = new Uint8Array(64 * 64 * 3);
+  let position = 0;
+  for (let offset = 0; offset < runs.length; offset += 4) {
+    const count = runs[offset];
+    if (count === 0 || position + count * 3 > bytes.length) return undefined;
+    for (let index = 0; index < count; index++, position += 3) bytes.set(runs.subarray(offset + 1, offset + 4), position);
+  }
+  return position === bytes.length ? bytes : undefined;
+}
+
+// Decodes a preset file read from the board into editor frames, with the stored brightness.
+// `order` is the panel color order the preset was written with.
+export function decodePresetFile(bytes, order = 'RGB') {
+  if (!Object.hasOwn(channelShifts, order)) throw new Error('パネルの色順を選択してください。');
+  const broken = () => new Error('基板のプリセットの形式を読み取れませんでした。');
+  const word = offset => bytes[offset] | bytes[offset + 1] << 8;
+  const stillBytes = 2 + 4 + 64 * 64 * 3;
+  if (bytes.length === stillBytes) {
+    const [brightness, swap] = bytes;
+    const pixels = bytes.subarray(6);
+    const crc = ((bytes[2] | bytes[3] << 8 | bytes[4] << 16 | bytes[5] << 24) >>> 0)
+      .toString(16).toUpperCase().padStart(8, '0');
+    if (crc !== checksum(pixels) || swap > 1) throw broken();
+    return { brightness, frames: [{ grid: unpackGrid(pixels, false, order, swap), milliseconds: 500 }] };
+  }
+  const magic = [76, 69, 68, 50]; // "LED2"
+  if (bytes.length < 8 || magic.some((value, index) => bytes[index] !== value)) throw broken();
+  const [count, brightness, swap, format] = bytes.subarray(4, 8);
+  if (count < 2 || count > 96 || swap > 1 || format > 2) throw broken();
+  const frames = [];
+  let position = 8;
+  for (let index = 0; index < count; index++) {
+    if (position + 2 > bytes.length) throw broken();
+    const milliseconds = word(position);
+    position += 2;
+    let size = format === 0 ? 64 * 64 * 2 : 64 * 64 * 3;
+    if (format === 2) {
+      if (position + 2 > bytes.length) throw broken();
+      size = word(position);
+      position += 2;
+    }
+    if (milliseconds < 1 || milliseconds > 60000 || position + size > bytes.length) throw broken();
+    let payload = bytes.subarray(position, position + size);
+    position += size;
+    if (format === 2 && size !== 64 * 64 * 3) payload = expandRuns(payload);
+    if (!payload) throw broken();
+    frames.push({ grid: unpackGrid(payload, format === 0, order, swap), milliseconds });
+  }
+  if (position !== bytes.length) throw broken();
+  return { brightness, frames };
+}
+
 export function packMirrorPixels(grid, order = 'RGB') {
   const [r, g, b] = channelShifts[order];
   const pixels = Uint8Array.from(grid.pixels, value =>

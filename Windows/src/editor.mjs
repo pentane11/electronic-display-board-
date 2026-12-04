@@ -8,8 +8,8 @@ import {
 import { readPresets, savePreset } from './presets.mjs';
 import { disconnectBoard, isConnected, requestBoard, withBluetooth } from './bluetooth.mjs';
 import {
-  deletePreset, fitName, listPresets, presetNameBytes, presetSlots, renamePreset, sendFrames, sendMirror,
-  sendPreset, showPreset, withPort,
+  decodePresetFile, deletePreset, fitName, listPresets, presetNameBytes, presetSlots, readPreset, renamePreset,
+  sendFrames, sendMirror, sendPreset, showPreset, withPort,
 } from './serial.mjs';
 
 const $ = id => document.getElementById(id);
@@ -785,6 +785,10 @@ function forgetBluetooth(device = bluetoothDevice) {
   if (bluetoothDevice === device) bluetoothDevice = undefined;
 }
 
+// Close the Bluetooth link when the editor closes, so Windows does not keep the board
+// connected and the board advertises again for the next search.
+window.addEventListener('pagehide', () => disconnectBoard(bluetoothDevice));
+
 async function chooseTarget(kind, reuse) {
   if (kind === 'usb') {
     let port = reuse ? lastPanelPort : undefined;
@@ -916,6 +920,7 @@ function renderBoardPresets() {
     const actions = document.createElement('td');
     actions.append(
       button('今の表示を登録', busy || width !== 64 || height !== 64, () => registerBoardPreset(slot)),
+      button('取り込んで編集', busy || !preset, () => importBoardPreset(slot)),
       button('表示', busy || !preset, () => showBoardPreset(slot)),
       button('名前を変える', busy || !preset, () => renameBoardPreset(slot)),
       button('削除', busy || !preset, () => deleteBoardPreset(slot)),
@@ -984,8 +989,31 @@ function loadBoardPresets() {
   });
 }
 
+const presetContents = preset => (preset.animated ? `動画 ${preset.frames}フレーム` : '静止画');
+
+// Reads the slot list from the board again, and asks before replacing a filled slot.
+async function confirmOverwrite(slot) {
+  let checked = false;
+  await boardTask('connect', async (link, signal) => {
+    report(`基板のプリセット${slot}を確認中…`);
+    await refreshBoard(link, signal);
+    checked = true;
+  });
+  if (!checked) return false;
+  const preset = boardPresets.slots[slot - 1];
+  if (!preset) return true;
+  const answer = await ask({
+    title: 'プリセットを上書き', confirm: '上書き',
+    message: `${presetLabel(slot)}（${presetContents(preset)}）が登録されています。` +
+      '今の表示で上書きすると、元の内容は戻せません。先に「取り込んで編集」でPCに読み込めば、編集して登録し直せます。',
+  });
+  if (answer === null) report(`${presetLabel(slot)}への登録を取りやめました`);
+  return answer !== null;
+}
+
 async function registerBoardPreset(slot) {
   if (panelWrite || mirrorControl) return;
+  if (!await confirmOverwrite(slot)) return;
   const answer = await askPresetName(`プリセット${slot}に今の表示を登録`,
     boardPresets?.slots[slot - 1]?.name || `プリセット${slot}`);
   if (!answer || current().grid.width !== 64 || current().grid.height !== 64) return;
@@ -998,6 +1026,28 @@ async function registerBoardPreset(slot) {
       }, options);
     await refreshBoard(link, signal);
     report(`今の表示を${presetLabel(slot)}として基板に登録しました${shortened(answer.truncated)}`);
+  });
+}
+
+function importBoardPreset(slot) {
+  if (panelWrite || mirrorControl) return;
+  const label = presetLabel(slot);
+  return boardTask('connect', async (link, signal) => {
+    report(`基板から${label}を読み込み中…`);
+    const bytes = await readPreset(link, slot, {
+      signal,
+      progress(done, total) {
+        if (!signal.aborted) report(`基板から${label}を読み込み中  ${Math.round(done / total * 100)}%`);
+      },
+    });
+    const { brightness, frames } = decodePresetFile(bytes, colorOrder.value);
+    setState(frames, 0);
+    $('brightness').value = String(brightness);
+    $('brightness').oninput();
+    boardDialog.close();
+    report(`${label}をエディタに取り込みました（${presetContents(boardPresets?.slots[slot - 1] ??
+      { animated: frames.length > 1, frames: frames.length })}、明るさ${$('brightness-value').textContent}）。` +
+      '編集したら「基板のプリセット…」から同じ番号に登録し直せます。元に戻す（↶）で取り込む前の表示に戻せます');
   });
 }
 

@@ -96,7 +96,7 @@ dialog label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
 .dialog-hint { font-size: 12px; color: var(--muted); max-width: 320px; }
 .dialog-actions { margin-top: 16px; justify-content: flex-end; }
 .hidden-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-#board-dialog { width: min(720px, 94vw); }
+#board-dialog { width: min(820px, 96vw); }
 .board-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .board-tools label { margin: 0; }
 #board-active { max-width: none; margin-top: 10px; }

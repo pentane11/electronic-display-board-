@@ -123,6 +123,7 @@ unsigned int frameDuration = 0;
 uint8_t draftFormat = kRgb565;
 size_t draftFrameBytes = kAnimationFrameBytes;
 unsigned long draftActivity = 0;
+bool holdingAnimationFrame = false;
 int pendingSlot = 0;
 unsigned int pendingBrightness = 64;
 unsigned int pendingSwap = 0;
@@ -523,11 +524,15 @@ bool showView(int view) {
   if (!panelReady) return false;
   playing.close();
   const bool shown = view == kNormalView ? showNormal() : showPreset(view);
-  if (shown) rememberView(view);
+  if (shown) {
+    holdingAnimationFrame = false;
+    rememberView(view);
+  }
   return shown;
 }
 
 void restoreSavedDisplay() {
+  holdingAnimationFrame = false;
   if (!panelReady) return;
   if (!showView(activeView)) showView(kNormalView);
 }
@@ -627,6 +632,11 @@ void discardDraft() {
   draftSlot = 0;
 }
 
+void abortDraft() {
+  discardDraft();
+  if (holdingAnimationFrame) restoreSavedDisplay();
+}
+
 const char* draftVersion() { return draftSlot == 0 ? "LED64/2" : "LED64/4"; }
 
 void beginReception(Reception kind, uint32_t crc, Source source) {
@@ -716,9 +726,11 @@ bool handleDraftCommand(const char* version) {
       restoreSavedDisplay();
       reply(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
     } else if (playSavedAnimation()) {
+      holdingAnimationFrame = false;
       rememberView(kNormalView);
       reply("LED64/2 OK %u", playingFrames);
     } else {
+      if (holdingAnimationFrame) restoreSavedDisplay();
       reply(panelReady ? "LED64/2 ERROR STORAGE" : "LED64/2 ERROR PANEL");
     }
     return true;
@@ -743,17 +755,18 @@ bool handleDraftCommand(const char* version) {
   return true;
 }
 
-// A new animation is written beside the saved one, so the old display stays until COMMIT.
-// Two long 24-bit animations may not fit in the animation partition, so the saved one is
-// removed when the next frame would not fit. The board then shows the saved still until COMMIT.
-void makeRoomForAnimation(size_t bytes) {
+// If both files cannot fit, stop playback and leave the last DMA frame visible.
+// Loading a saved still here would overwrite the incoming frame before it is stored.
+bool makeRoomForAnimation(size_t bytes) {
   const size_t needed = bytes + kStorageMarginBytes;
   const size_t used = animationStorage.usedBytes();
   const size_t total = animationStorage.totalBytes();
-  if (used + needed <= total || !animationStorage.exists(kAnimationPath)) return;
-  if (activeView == kNormalView) playing.close();
-  animationStorage.remove(kAnimationPath);
-  if (activeView == kNormalView) showNormal();
+  if (used + needed <= total || !animationStorage.exists(kAnimationPath)) return true;
+  if (activeView == kNormalView && playing) {
+    playing.close();
+    holdingAnimationFrame = true;
+  }
+  return animationStorage.remove(kAnimationPath);
 }
 
 void handleAnimationCommand() {
@@ -802,7 +815,7 @@ void handleAnimationCommand() {
                               static_cast<uint8_t>(requestedBrightness),
                               static_cast<uint8_t>(requestedSwap), format};
     if (!draft || draft.write(header, sizeof(header)) != sizeof(header)) {
-      discardDraft();
+      abortDraft();
       reply("LED64/2 ERROR STORAGE");
       return;
     }
@@ -901,7 +914,7 @@ void handlePresetCommand() {
       reply("LED64/4 ERROR SLOT");
       return;
     }
-    discardDraft();
+    abortDraft();
     if (!validBrightness(requestedBrightness) || requestedSwap > 1 ||
         !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
       reply("LED64/4 ERROR COMMAND");
@@ -918,7 +931,7 @@ void handlePresetCommand() {
       reply("LED64/4 ERROR SLOT");
       return;
     }
-    discardDraft();
+    abortDraft();
     if (count < 2 || count > kMaxFrames || !validBrightness(requestedBrightness) || requestedSwap > 1 ||
         !animationFormat(bits, format) || !decodeHex(name, draftName, sizeof(draftName), draftNameLength)) {
       reply("LED64/4 ERROR COMMAND");
@@ -993,9 +1006,9 @@ void handleCommand(Source source) {
     reply("LED64/1 ERROR COMMAND");
     return;
   }
+  abortDraft();
   brightness = requestedBrightness;
   swapGreenBlue = requestedSwap;
-  discardDraft();
   beginReception(Reception::still, static_cast<uint32_t>(crc), source);
 }
 
@@ -1050,22 +1063,22 @@ void finishAnimationFrame() {
   receiving = Reception::none;
   const char* version = draftVersion();
   if (checksum(frame, draftFrameBytes) != expectedCRC) {
-    discardDraft();
+    abortDraft();
     reply("%s ERROR CHECKSUM", version);
     return;
   }
   if (draftFormat == kRgb888Sized && draftFrameBytes < kTrueColorFrameBytes && !validRuns(frame, draftFrameBytes)) {
-    discardDraft();
+    abortDraft();
     reply("%s ERROR FRAME", version);
     return;
   }
   const uint8_t record[] = {static_cast<uint8_t>(frameDuration), static_cast<uint8_t>(frameDuration >> 8),
                             static_cast<uint8_t>(draftFrameBytes), static_cast<uint8_t>(draftFrameBytes >> 8)};
   const size_t recordBytes = draftFormat == kRgb888Sized ? 4 : 2;
-  if (draftSlot == 0) makeRoomForAnimation(recordBytes + draftFrameBytes);
-  if (draft.write(record, recordBytes) != recordBytes ||
+  if ((draftSlot == 0 && !makeRoomForAnimation(recordBytes + draftFrameBytes)) ||
+      draft.write(record, recordBytes) != recordBytes ||
       draft.write(frame, draftFrameBytes) != draftFrameBytes) {
-    discardDraft();
+    abortDraft();
     reply("%s ERROR STORAGE", version);
     return;
   }
@@ -1277,7 +1290,7 @@ void loop() {
     replySource = receivingSource;
     if (receiving == Reception::animation) {
       const char* version = draftVersion();
-      discardDraft();
+      abortDraft();
       reply("%s ERROR TIMEOUT", version);
     } else if (receiving == Reception::live) {
       stopLive();
@@ -1291,7 +1304,7 @@ void loop() {
   }
   if (liveActive && millis() - liveActivity > 3500) stopLive();
   const unsigned long draftLimit = draftSource == Source::ble ? 30000 : 10000;
-  if (draft && millis() - draftActivity > draftLimit) discardDraft();
+  if (draft && millis() - draftActivity > draftLimit) abortDraft();
 
   while (Serial.available() > 0) receiveByte(Source::usb, usbInput, Serial.read());
   if (bleReceived != nullptr) {
@@ -1307,7 +1320,7 @@ void loop() {
     bleInput.length = 0;
     bleInput.discard = false;
     if (receiving != Reception::none && receivingSource == Source::ble) receiving = Reception::none;
-    if (draft && draftSource == Source::ble) discardDraft();
+    if (draft && draftSource == Source::ble) abortDraft();
     if (liveActive && liveSource == Source::ble) stopLive();
     if (bleReceived != nullptr) xStreamBufferReset(bleReceived);
   }
